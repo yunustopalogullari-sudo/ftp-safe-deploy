@@ -69,7 +69,7 @@ PASSWORD_CMD=security find-generic-password -a web123 -s my-ftp -w
 | `PROTOCOL` | `ftps` | `ftps` (explicit TLS) or `ftp`. |
 | `PLAIN_FALLBACK_EXT` | | Extensions to send over plain FTP even when `PROTOCOL=ftps`, for hosts whose upload scanners stall FTPS transfers of e.g. `php`. |
 | `HEALTH_URLS` | | Space-separated URLs that must answer 2xx/3xx after a deploy, or it rolls back. |
-| `EXCLUDE` | | Space-separated glob patterns that are never uploaded. |
+| `EXCLUDE` | | Space-separated glob patterns, matched against the path relative to `LOCAL_DIR`, that are never uploaded. Naming an excluded file on the command line is an error and nothing is uploaded. |
 | `PASSWORD_CMD` | | Command that prints the password (Keychain, `pass`, Doppler, 1Password CLI ...). |
 | `CURL_EXTRA` | | Extra curl flags, e.g. `--limit-rate 500k`. |
 
@@ -89,6 +89,7 @@ ftp-safe-deploy index.php css/a.css   # upload just these files
 ftp-safe-deploy list             # list deploy backups
 ftp-safe-deploy restore          # undo the most recent deploy
 ftp-safe-deploy restore 20261023-141502-01
+ftp-safe-deploy restore --dry-run # show what would be restored and deleted, without connecting
 ```
 
 Only files whose SHA-256 changed since the last **successful** deploy are uploaded. A failed or
@@ -108,7 +109,7 @@ jobs:
     concurrency: production-ftp
     steps:
       - uses: actions/checkout@v4
-      - uses: yunustopalogullari-sudo/ftp-safe-deploy@v0.2.0
+      - uses: yunustopalogullari-sudo/ftp-safe-deploy@v0.3.0
         with:
           server: ftp.example.com
           username: web123
@@ -136,13 +137,41 @@ How it differs from running the tool on your own machine:
   notice; use `all: true`.
 - Secrets are not available to workflows from forks, so run it on `push`, not on `pull_request`.
 
+## Use it from an AI agent
+
+The `safe-deploy` skill makes a coding agent deploy through this tool (dry run, backup, upload, check,
+then tell you the `restore` command) instead of overwriting live files with raw FTP commands.
+
+In Claude Code:
+
+```
+/plugin marketplace add yunustopalogullari-sudo/ftp-safe-deploy
+/plugin install safe-deploy@ftp-safe-deploy
+```
+
+For other agents, copy [`skills/safe-deploy`](skills/safe-deploy) into the agent's skills folder.
+
+## Symptoms this addresses
+
+- Site broken after FTP upload
+- Half-uploaded file after a dropped connection
+- No rollback on shared hosting
+- White page or PHP parse error after deploy
+
 ## Guarantees and limits
 
-- If the **backup** step fails, nothing is uploaded.
+- If the **backup** step fails, nothing is uploaded. A file is recorded as "did not exist" (which makes
+  `restore` delete it) only if a directory listing confirms it is not there; a file that exists but
+  cannot be read stops the deploy. This relies on the server's listing: a server that hides a file from
+  `LIST -a` and also refuses `SIZE` for it cannot be detected.
 - If `REMOTE_TEMP_DIR` is set but unusable (missing and not creatable, not writable, or inside the
   web root), the deploy **stops before uploading** — it never silently falls back to the web root.
-- If an **upload, size check or rename** fails, the live file is untouched. Already-renamed files
-  stay live, and the tool prints the `restore` command for that deploy.
+- If the **upload, the size check of the temp file, or the rename** fails, the live file is untouched.
+- If the size is wrong **after** the rename, the live file has already been replaced: the tool then puts
+  the backed-up version back (or removes the file if it was new). If that fails too, it says the live
+  file may be wrong.
+- In all these cases the deploy stops, files renamed earlier stay live, and the tool prints the
+  `restore` command for that deploy.
 - **Temp files.** The tool tries to delete a temp file after any failure. If that also fails (for
   example the connection is gone), it prints the full remote path so you can delete it by hand.
   Leftovers are named `.fsd-<random>-...`; later runs ignore them and use new random names, so
@@ -185,12 +214,13 @@ python3 -m pip install pyftpdlib
 bash tests/run.sh
 ```
 
-The suite (37 checks) starts a real local FTP server and covers uploads, exclusions, incremental
+The suite (63 checks) starts a real local FTP server and covers uploads, exclusions, incremental
 deploys, dry runs, backups, byte-exact restore of a modified binary file, restore removing added
 files, automatic health-check rollback, an upload cut off mid-transfer (live file intact, no temp
 file left, retried on the next run), `REMOTE_TEMP_DIR` (nested paths, rename failure keeps the live
 file, refusal of a temp dir inside the web root or an unusable one, no silent fallback),
-owner-only backups, password secrecy and backup naming. CI runs it on Ubuntu and macOS.
+`EXCLUDE` handling, `restore --dry-run`, unreadable and missing files during backup, a size mismatch
+after rename, owner-only backups, password secrecy and backup naming. CI runs it on Ubuntu and macOS.
 
 Also verified by hand against netcup shared hosting over FTPS: modify → restore is byte-exact
 (checked over FTPS and HTTP); an upload cut after 4 seconds leaves the live file untouched; a

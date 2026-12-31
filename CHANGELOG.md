@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 (2026-12-31)
+- Agent skill `skills/safe-deploy`, installable as a Claude Code plugin or by copying the folder.
+- Fix: `EXCLUDE` patterns are no longer expanded against the current folder (`*.log` could miss files
+  under `LOCAL_DIR`).
+- Change: naming an excluded file (including `.ftpdeploy` and other built-in exclusions) on the command
+  line is now an error instead of uploading it. File names containing `..` are refused.
+- Fix: `restore --dry-run` no longer performs the restore; it prints the plan without connecting.
+- Change: unsupported option combinations (`list --dry-run`, `restore --all`, two STAMPs, `--all` with
+  file names) are usage errors.
+- Fix: a file that exists but cannot be read is no longer recorded as absent (which made `restore`
+  delete it). Absence is confirmed by a directory listing, otherwise the deploy stops.
+- Fix: after a size mismatch following the rename, the backed-up version is put back.
+
 ## 0.2.0 (2026-11-02)
 - GitHub Action (`action.yml`): state cached between runs, backups stay on the runner, tested in CI.
 - Host compatibility report form and a per-scenario table (worked / failed with report link / not tried); netcup test recorded as #2.

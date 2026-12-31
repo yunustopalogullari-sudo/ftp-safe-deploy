@@ -1,0 +1,13 @@
+{
+  "name": "safe-deploy",
+  "version": "0.3.0",
+  "description": "Agent skill for ftp-safe-deploy: reversible FTP/FTPS deploys to shared hosting, with remote backup, size check, rename into place and restore.",
+  "author": {
+    "name": "Yunus Emre Topaloğulları",
+    "url": "https://github.com/yunustopalogullari-sudo"
+  },
+  "homepage": "https://github.com/yunustopalogullari-sudo/ftp-safe-deploy",
+  "repository": "https://github.com/yunustopalogullari-sudo/ftp-safe-deploy",
+  "license": "MIT",
+  "keywords": ["ftp", "ftps", "deploy", "shared-hosting", "rollback", "backup"]
+}

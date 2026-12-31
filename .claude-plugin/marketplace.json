@@ -1,0 +1,18 @@
+{
+  "name": "ftp-safe-deploy",
+  "owner": {
+    "name": "Yunus Emre Topaloğulları",
+    "url": "https://github.com/yunustopalogullari-sudo"
+  },
+  "metadata": {
+    "description": "Agent skill for reversible FTP/FTPS deploys to shared hosting.",
+    "version": "0.3.0"
+  },
+  "plugins": [
+    {
+      "name": "safe-deploy",
+      "description": "Deploy to shared hosting over FTP/FTPS with a remote backup first and a restore command afterwards.",
+      "source": "./"
+    }
+  ]
+}

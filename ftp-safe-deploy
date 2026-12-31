@@ -9,7 +9,7 @@
 # fails afterwards, it rolls back on its own. Every deploy can be undone later.
 set -u -o pipefail
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 # Read a fixed number of bytes: piping /dev/urandom into tr hangs forever where SIGPIPE is ignored
 # (e.g. GitHub's macOS runners), because tr then never notices that head has gone away.
 RUN_ID="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
@@ -19,13 +19,14 @@ STATE_FILE=".ftpdeploy-state"
 BACKUP_ROOT=".deploy-backups"
 
 die()  { echo "error: $*" >&2; exit 1; }
+usage_error() { echo "error: $*" >&2; usage >&2; exit 2; }
 info() { echo "$*"; }
 
 usage() {
   cat <<'EOF'
 Usage:
   ftp-safe-deploy [deploy] [--dry-run] [--all] [FILE...]   upload changed files (or the given ones)
-  ftp-safe-deploy restore [STAMP]                          undo a deploy (default: the latest)
+  ftp-safe-deploy restore [--dry-run] [STAMP]              undo a deploy (default: the latest)
   ftp-safe-deploy list                                     list deploy backups
   ftp-safe-deploy --version | --help
 
@@ -58,6 +59,9 @@ load_config() {
   REMOTE_DIR="${REMOTE_DIR#/}"; REMOTE_DIR="${REMOTE_DIR%/}"
   REMOTE_TEMP_DIR="${REMOTE_TEMP_DIR#/}"; REMOTE_TEMP_DIR="${REMOTE_TEMP_DIR%/}"
   LOCAL_DIR="${LOCAL_DIR%/}"
+  # split on whitespace without pathname expansion: "*.log" must not turn into local file names
+  EXCLUDE_PATS=()
+  read -r -a EXCLUDE_PATS <<< "$EXCLUDE"
 }
 
 # Credentials go into a 0600 curl config file so the password never shows up in `ps`.
@@ -111,7 +115,7 @@ excluded() {   # $1 = relative path
     .git/*|*/.git/*|"$BACKUP_ROOT"/*|"$CONFIG_FILE"|"$STATE_FILE"|.fsd-*|*/.fsd-*|.DS_Store|*/.DS_Store) return 0;;
   esac
   local pat
-  for pat in $EXCLUDE; do
+  for pat in ${EXCLUDE_PATS[@]+"${EXCLUDE_PATS[@]}"}; do
     # shellcheck disable=SC2254
     case "$1" in $pat) return 0;; esac
   done
@@ -149,15 +153,44 @@ forget_state() {   # $1 = file with relative paths: their live copy no longer ma
 }
 
 # ------------------------------------------------------------------ remote operations
+remote_absent() {   # $1 = path below the login dir. True only if the server positively shows it is not there.
+  local path="$1" name parent url plain all code
+  [ -z "$(c "$PROTOCOL" -I "$(base_url)/$path" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')" ] || return 1
+  while :; do
+    name="${path##*/}"
+    case "$path" in */*) parent="${path%/*}/";; *) parent="";; esac
+    url="$(base_url)/$parent"
+    plain="$(c "$PROTOCOL" "$url" 2>/dev/null)"; code=$?
+    if [ $code -eq 0 ]; then
+      # many servers list dot files only with -a, so a dot file cannot be ruled out without it
+      all="$(c "$PROTOCOL" -X 'LIST -a' "$url" 2>/dev/null)" || { case "$name" in .*) return 1;; esac; all=""; }
+      # suffix match works for any listing format; a false match only makes the deploy stop
+      printf '%s\n%s\n' "$plain" "$all" | tr -d '\r' | FSD_NAME="$name" LC_ALL=C awk '
+        function is(s,  k) { k = length(s) - length(n); return s == n || (k > 0 && substr(s, k + 1) == n && substr(s, k, 1) ~ /[ \t]/) }
+        BEGIN { n = ENVIRON["FSD_NAME"] }
+        { if (is($0)) found = 1; if (sub(/ -> .*/, "") && is($0)) found = 1 }
+        END { exit found }'
+      return
+    fi
+    # 9 = cannot enter the folder: it is missing or locked, so look for it in its own parent
+    [ $code -eq 9 ] && [ -n "$parent" ] || return 1
+    path="${parent%/}"
+  done
+}
+
 backup_one() {   # $1 = relative path, $2 = backup dir -> prints "present" or "absent"
   local dst="$2/files/$1" out code
   mkdir -p "$(dirname "$dst")"
   out="$(c "$PROTOCOL" "$(base_url)$(rpath "$1")" -o "$dst" 2>&1)"; code=$?
   if [ $code -eq 0 ]; then echo present; return 0; fi
   rm -f "$dst"
-  # 78 = remote file not found, 9 = access denied to a missing dir: both mean "did not exist"
-  case "$code" in 78|9) echo absent; return 0;; esac
-  echo "$out" >&2; return 1
+  # 78 (not found) and 9 (access denied) are also what servers answer for files they will not hand
+  # out. "absent" makes restore DELETE the file, so it has to be confirmed by a directory listing.
+  local full; full="$(rpath "$1")"
+  case "$code" in 78|9) if remote_absent "${full#/}"; then echo absent; return 0; fi;; esac
+  echo "$out" >&2
+  echo "could not back up $1 (curl exit $code) and could not confirm that it does not exist on the server" >&2
+  return 1
 }
 
 tmp_path() {   # $1 = relative path -> absolute remote temp path (random, keeps the extension).
@@ -192,7 +225,7 @@ preflight_temp() {   # REMOTE_TEMP_DIR must exist (or be creatable), be writable
   c "$PROTOCOL" "$(base_url)/" -Q "DELE $probe" -o /dev/null 2>/dev/null || true
 }
 
-safe_put() {   # $1 = local file, $2 = relative remote path
+safe_put() {   # $1 = local file, $2 = relative remote path; returns 2 if the live file was already replaced
   local src="$1" p="$2" want got proto tmp
   want="$(wc -c < "$src" | tr -d ' ')"
   proto="$(proto_for "$p")"
@@ -207,11 +240,21 @@ safe_put() {   # $1 = local file, $2 = relative remote path
   if ! c "$PROTOCOL" --ftp-create-dirs "$(base_url)$(rpath "$(dirname "$p")")/" -Q "-RNFR $tmp" -Q "-RNTO $(rpath "$p")" -o /dev/null; then
     echo "  ✗ $p: rename into place failed, live file untouched"; cleanup_tmp "$tmp"; return 1
   fi
-  [ "$(remote_size "$p")" = "$want" ] || { echo "  ✗ $p: size mismatch after rename"; return 1; }
+  [ "$(remote_size "$p")" = "$want" ] || { echo "  ✗ $p: size mismatch after rename"; return 2; }
   echo "  ✓ $p ($want bytes)"
 }
 
 remote_delete() { c "$PROTOCOL" "$(base_url)/" -Q "DELE $(rpath "$1")" -o /dev/null; }
+
+put_back() {   # $1 = relative path, $2 = backup dir: undo one file that was replaced but does not verify
+  if grep -qxF "absent"$'\t'"$1" "$2/manifest"; then
+    remote_delete "$1" && { echo "  ✓ $1: removed again (did not exist before)"; return 0; }
+  else
+    safe_put "$2/files/$1" "$1" && { echo "  ✓ $1: previous version put back"; return 0; }
+  fi
+  echo "  ! $1: could not put the previous version back, the live file may be wrong"
+  return 1
+}
 
 health_ok() {
   [ -n "$HEALTH_URLS" ] || return 0
@@ -240,13 +283,23 @@ do_restore() {
   dir="$BACKUP_ROOT/$stamp"
   [ -f "$dir/manifest" ] || die "no backup '$stamp' (try: ftp-safe-deploy list)"
   [ -f "$dir/COMPLETE" ] || die "backup '$stamp' is incomplete, refusing to restore from it"
+  if [ "${DRY_RUN:-0}" = 1 ]; then
+    info "Restore plan: $stamp -> $FTP_HOST:/$REMOTE_DIR"
+    while IFS=$'\t' read -r state p; do
+      if [ "$state" = present ]; then info "  - would restore $p"; else info "  - would delete $p (did not exist before the deploy)"; fi
+    done < "$dir/manifest"
+    info "(dry run: nothing was changed)"
+    return 0
+  fi
   info "Restoring $stamp -> $FTP_HOST:/$REMOTE_DIR"
   # Restored files no longer match what is on this machine: drop them from the deploy state so
   # the next normal deploy uploads them again (issue #1). Done per file, even if restore stops.
   local touched; touched="$(mktemp)"
   while IFS=$'\t' read -r state p; do
     if [ "$state" = present ]; then
-      safe_put "$dir/files/$p" "$p" || { forget_state "$touched"; rm -f "$touched"; die "restore stopped at $p (nothing else changed)"; }
+      safe_put "$dir/files/$p" "$p" || {
+        [ $? -ne 2 ] || echo "$p" >> "$touched"   # replaced but unverified: must be re-uploaded later
+        forget_state "$touched"; rm -f "$touched"; die "restore stopped at $p (nothing else changed)"; }
     else
       if remote_delete "$p"; then echo "  ✓ removed $p (did not exist before)"; else echo "  ! could not remove $p"; fi
     fi
@@ -257,9 +310,17 @@ do_restore() {
 }
 
 do_deploy() {
-  local list stamp dir p state n=0 total
+  local list stamp dir p f state n=0 total rc
   list="$(mktemp)"
-  if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$list"; else changed_files > "$list"; fi
+  if [ $# -gt 0 ]; then
+    for f in "$@"; do
+      # normalise first, so ./x or a//x cannot slip past EXCLUDE
+      p="$(printf '%s' "$f" | sed -e 's#//*#/#g' -e ':a' -e 's#/\./#/#' -e 'ta' -e 's#^\(\./\)*##' -e 's#^/##')"
+      case "/$p/" in */../*) rm -f "$list"; die "'..' is not allowed in file names: $f";; esac
+      if excluded "$p"; then rm -f "$list"; die "$f matches EXCLUDE or a built-in exclusion, so it is never uploaded. Nothing was uploaded."; fi
+      echo "$p" >> "$list"
+    done
+  else changed_files > "$list"; fi
   total="$(grep -c . "$list" || true)"
   if [ "$total" = 0 ]; then info "Nothing changed since the last deploy."; rm -f "$list"; return 0; fi
   while IFS= read -r p; do [ -f "$LOCAL_DIR/$p" ] || die "not a local file: $p"; done < "$list"
@@ -290,7 +351,12 @@ do_deploy() {
   info "2/3 uploading (temp file + size check + rename)"
   [ -n "$REMOTE_TEMP_DIR" ] || info "  note: REMOTE_TEMP_DIR is not set, so in-flight temp files sit inside the web root and may be reachable over HTTP for a few seconds (see README)."
   while IFS= read -r p; do
-    if ! safe_put "$LOCAL_DIR/$p" "$p"; then
+    safe_put "$LOCAL_DIR/$p" "$p"; rc=$?
+    if [ $rc -ne 0 ]; then
+      if [ $rc -eq 2 ]; then
+        put_back "$p" "$dir"
+        f="$(mktemp)"; echo "$p" > "$f"; forget_state "$f"; rm -f "$f"
+      fi
       info "Stopped after $n/$total file(s). Undo with: ftp-safe-deploy restore $stamp"
       rm -f "$list"; exit 1
     fi
@@ -335,9 +401,16 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+case "$CMD" in
+  list) [ "$DRY_RUN$ALL" = 00 ] && [ ${#FILES[@]} -eq 0 ] || usage_error "list takes no options or arguments";;
+  restore) [ "$ALL" = 0 ] || usage_error "restore does not support --all"
+    [ ${#FILES[@]} -le 1 ] || usage_error "restore takes at most one STAMP";;
+  deploy) [ "$ALL" = 0 ] || [ ${#FILES[@]} -eq 0 ] || usage_error "--all cannot be combined with file names";;
+esac
+
 load_config
 case "$CMD" in
   list) do_list;;
-  restore) setup_auth; preflight_temp; do_restore "${FILES[0]:-}";;
+  restore) [ "$DRY_RUN" = 1 ] || { setup_auth; preflight_temp; }; do_restore "${FILES[0]:-}";;
   deploy) do_deploy ${FILES[@]+"${FILES[@]}"};;
 esac

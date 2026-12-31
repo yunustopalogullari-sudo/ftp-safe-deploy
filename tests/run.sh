@@ -141,6 +141,119 @@ check "password not in process args"  '! grep -q secret "$WORK/out1"'
 "$TOOL" list > "$WORK/out9" 2>&1
 check "one backup per deploy"         '[ "$(grep -c "file(s)" "$WORK/out9")" -ge 14 ]'
 
+echo "EXCLUDE is not expanded against the current folder"
+mkdir -p dist; echo a > dist/app.log; echo p > dist/page.html; echo d > debug.log
+sed -i.bak 's#^EXCLUDE=.*#EXCLUDE=*.log secret/* .env#' .ftpdeploy && rm -f .ftpdeploy.bak
+echo "LOCAL_DIR=dist" >> .ftpdeploy
+"$TOOL" --all > "$WORK/out28" 2>&1
+check "glob excludes under LOCAL_DIR" '[ -f "$SERVER/www/page.html" ] && [ ! -e "$SERVER/www/app.log" ]'
+sed -i.bak '/LOCAL_DIR/d' .ftpdeploy && rm -f .ftpdeploy.bak
+
+echo "explicitly named files obey EXCLUDE"
+echo "PW=1" > .env; echo ok > named.txt
+"$TOOL" --dry-run .env > "$WORK/out29" 2>&1
+# shellcheck disable=SC2034  # read inside the eval in check()
+rc3=$?
+check "dry run refuses excluded file" '[ $rc3 -ne 0 ] && grep -q "matches EXCLUDE" "$WORK/out29"'
+"$TOOL" named.txt .env > "$WORK/out30" 2>&1
+check "nothing uploaded with it"      '[ ! -e "$SERVER/www/.env" ] && [ ! -e "$SERVER/www/named.txt" ]'
+"$TOOL" ./.env > "$WORK/out31" 2>&1; "$TOOL" ./secret//k.txt >> "$WORK/out31" 2>&1; "$TOOL" css/../.env >> "$WORK/out31" 2>&1
+check "other spellings are refused"   '[ ! -e "$SERVER/www/.env" ] && [ ! -e "$SERVER/www/secret/k.txt" ]'
+"$TOOL" .ftpdeploy > "$WORK/out32" 2>&1
+check "config file is never uploaded" '[ ! -e "$SERVER/www/.ftpdeploy" ]'
+"$TOOL" ./named.txt > "$WORK/out33" 2>&1
+check "./file still deploys"          '[ "$(cat "$SERVER/www/named.txt")" = ok ]'
+
+echo "restore --dry-run changes nothing"
+echo changed > named.txt; echo added > dry-new.txt
+"$TOOL" named.txt dry-new.txt > "$WORK/out34" 2>&1
+cp .ftpdeploy-state "$WORK/state.before"
+# no password and a closed port: a dry run must neither prompt nor connect
+sed -i.bak "s#^FTP_PORT=.*#FTP_PORT=9#" .ftpdeploy && rm -f .ftpdeploy.bak
+FTP_PASSWORD='' "$TOOL" restore --dry-run > "$WORK/out35" 2>&1 < /dev/null
+# shellcheck disable=SC2034  # read inside the eval in check()
+rc4=$?
+sed -i.bak "s#^FTP_PORT=.*#FTP_PORT=$PORT#" .ftpdeploy && rm -f .ftpdeploy.bak
+check "restore dry run exits 0 offline" '[ $rc4 -eq 0 ] && grep -q "nothing was changed" "$WORK/out35"'
+check "it lists restore and delete"   'grep -q "would restore named.txt" "$WORK/out35" && grep -q "would delete dry-new.txt" "$WORK/out35"'
+check "live files and state kept"     '[ "$(cat "$SERVER/www/named.txt")" = changed ] && [ -f "$SERVER/www/dry-new.txt" ] && cmp -s .ftpdeploy-state "$WORK/state.before"'
+usage_fails() { "$TOOL" "$@" > "$WORK/usage" 2>&1; [ $? -eq 2 ] && grep -q "^Usage:" "$WORK/usage"; }
+check "list --dry-run is an error"    'usage_fails list --dry-run'
+check "restore --all is an error"     'usage_fails restore --all && [ "$(cat "$SERVER/www/named.txt")" = changed ]'
+check "two STAMPs are an error"       'usage_fails restore a b'
+check "--all with files is an error"  'usage_fails --all named.txt'
+
+echo "backup only records absent when it is really absent"
+last_manifest() { cat "$(find .deploy-backups -name manifest | LC_ALL=C sort | tail -1)"; }
+echo brand > brand-new.txt
+"$TOOL" brand-new.txt > "$WORK/out36" 2>&1
+check "missing file is absent"        'last_manifest | grep -q "^absent	brand-new.txt"'
+echo dot > .newdot
+"$TOOL" .newdot > "$WORK/out46" 2>&1
+check "missing dot file is absent"    'last_manifest | grep -q "^absent	.newdot" && [ -f "$SERVER/www/.newdot" ]'
+mkdir -p nodir/sub; echo n > nodir/sub/new.txt
+"$TOOL" nodir/sub/new.txt > "$WORK/out37" 2>&1
+check "missing parent dir is absent"  'last_manifest | grep -q "^absent	nodir/sub/new.txt" && [ -f "$SERVER/www/nodir/sub/new.txt" ]'
+sed -i.bak 's#^REMOTE_DIR=.*#REMOTE_DIR=fresh/root#' .ftpdeploy && rm -f .ftpdeploy.bak
+"$TOOL" brand-new.txt > "$WORK/out38" 2>&1
+check "missing REMOTE_DIR is absent"  'last_manifest | grep -q "^absent	brand-new.txt" && [ -f "$SERVER/fresh/root/brand-new.txt" ]'
+sed -i.bak 's#^REMOTE_DIR=.*#REMOTE_DIR=www#' .ftpdeploy && rm -f .ftpdeploy.bak
+
+unreadable() {   # $1 = file to deploy, $2 = server path to lock. Must stop without touching anything.
+  local out="$WORK/unreadable" rc
+  echo new > "$1"; echo other > other.txt
+  chmod 000 "$SERVER/www/$2"
+  "$TOOL" other.txt "$1" > "$out" 2>&1; rc=$?
+  chmod 755 "$SERVER/www/$2"
+  [ $rc -ne 0 ] && grep -qF "could not back up $1" "$out" && grep -q "NOTHING was uploaded" "$out" \
+    && [ ! -e "$SERVER/www/other.txt" ] && [ "$(cat "$SERVER/www/$1")" = old ]
+}
+mkdir -p priv; echo old > noread.txt; echo old > .hidden; echo old > priv/f.txt
+"$TOOL" noread.txt .hidden priv/f.txt > "$WORK/out39" 2>&1
+check "unreadable file stops deploy"  'unreadable noread.txt noread.txt'
+check "unreadable dot file too"       'unreadable .hidden .hidden'
+check "unreadable folder (exit 9)"    'unreadable priv/f.txt priv'
+# if SIZE fails as well, the directory listing alone has to catch the file
+mkdir -p "$WORK/nosize"
+cat > "$WORK/nosize/curl" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = -I ] && exit 19; done
+exec "$(command -v curl)" "\$@"
+EOF
+chmod +x "$WORK/nosize/curl"
+check "listing alone catches it"      'PATH="$WORK/nosize:$PATH" unreadable noread.txt noread.txt'
+
+echo "size mismatch after rename puts the old file back"
+# curl shim: damages the live file right after the rename, once (or every time with FSD_CORRUPT=always)
+mkdir -p "$WORK/corrupt"
+cat > "$WORK/corrupt/curl" <<EOF
+#!/usr/bin/env bash
+"$(command -v curl)" "\$@"; rc=\$?
+case "\$*" in *"-RNTO /www/corrupt"*)
+  if [ -f "$WORK/flag" ] || [ "\${FSD_CORRUPT:-}" = always ]; then
+    rm -f "$WORK/flag"; for f in "$SERVER"/www/corrupt*; do printf 'broken!' > "\$f"; done
+  fi;;
+esac
+exit \$rc
+EOF
+chmod +x "$WORK/corrupt/curl"
+echo good-old > corrupt.txt; "$TOOL" corrupt.txt > "$WORK/out40" 2>&1
+echo good-new-longer > corrupt.txt; touch "$WORK/flag"
+PATH="$WORK/corrupt:$PATH" "$TOOL" corrupt.txt > "$WORK/out41" 2>&1
+# shellcheck disable=SC2034  # read inside the eval in check()
+rc5=$?
+check "mismatch exits non-zero"       '[ $rc5 -ne 0 ] && grep -q "size mismatch after rename" "$WORK/out41"'
+check "previous version is live"      '[ "$(cat "$SERVER/www/corrupt.txt")" = good-old ] && grep -q "previous version put back" "$WORK/out41"'
+"$TOOL" > "$WORK/out42" 2>&1
+check "next deploy uploads it again"  '[ "$(cat "$SERVER/www/corrupt.txt")" = good-new-longer ]'
+rm corrupt.txt "$SERVER/www/corrupt.txt"; echo first-time > corrupt-new.txt; touch "$WORK/flag"
+PATH="$WORK/corrupt:$PATH" "$TOOL" corrupt-new.txt > "$WORK/out43" 2>&1
+check "damaged new file is removed"   '[ ! -e "$SERVER/www/corrupt-new.txt" ] && grep -q "removed again" "$WORK/out43"'
+echo good-old > corrupt.txt; "$TOOL" corrupt.txt > "$WORK/out44" 2>&1
+echo good-new-longer > corrupt.txt
+FSD_CORRUPT=always PATH="$WORK/corrupt:$PATH" "$TOOL" corrupt.txt > "$WORK/out45" 2>&1
+check "failed put-back is reported"   'grep -q "may be wrong" "$WORK/out45" && grep -q "restore 2" "$WORK/out45"'
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
